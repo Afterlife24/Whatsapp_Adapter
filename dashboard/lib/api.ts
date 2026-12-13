@@ -136,6 +136,21 @@ export const release = (phone: string) =>
     body: JSON.stringify({ phone_number: phone }),
   });
 
+export interface ResetResult {
+  phone_number: string;
+  chats_deleted: number;
+  sessions_deleted: number;
+  leads_deleted: number;
+  reset_epoch: number;
+}
+
+/** Wipe a conversation so the next message starts fresh (new AI memory). */
+export const resetConversation = (phone: string) =>
+  req<{ reset: ResetResult[] }>("/adapter/sessions/reset", {
+    method: "POST",
+    body: JSON.stringify({ phone_numbers: [phone] }),
+  });
+
 export const sendMessage = (phone: string, message: string) =>
   req<{ success: boolean; error?: string; error_code?: string }>(
     "/adapter/send-message",

@@ -269,6 +269,14 @@ CREATE INDEX IF NOT EXISTS idx_wa_sessions_agent ON wa_sessions(agent_number);
 CREATE INDEX IF NOT EXISTS idx_wa_sessions_status ON wa_sessions(lead_status);
 CREATE INDEX IF NOT EXISTS idx_wa_leads_created ON wa_leads(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wa_leads_agent ON wa_leads(agent_number);
+
+-- Conversation resets. Survives deleting wa_sessions so the next message uses a
+-- new AgentX session key (fresh AI memory) instead of resuming the old run.
+CREATE TABLE IF NOT EXISTS wa_session_epochs (
+    phone_number VARCHAR(100) PRIMARY KEY,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    reset_at TIMESTAMPTZ DEFAULT NOW()
+);
 """
 
 
@@ -851,7 +859,7 @@ async def whatsapp_webhook(
     dograh_response = await _send_to_dograh(
         api_key=api_key,
         trigger_path=trigger_path,
-        session_key=sender,
+        session_key=await _dograh_session_key(sender),
         text=user_message,
     )
     assistant_text = dograh_response["assistant_text"]
@@ -1054,6 +1062,31 @@ def _send_twilio_reply(to: str, body: str, media_url: str = "", content_sid: str
 # ---------------------------------------------------------------------------
 # Dograh API
 # ---------------------------------------------------------------------------
+
+def _phone_variants(raw: str) -> tuple[str, str]:
+    """Return (plain '+N', whatsapp 'whatsapp:+N') forms of a phone number."""
+    n = (raw or "").replace("whatsapp:", "").replace(" ", "").strip()
+    if n and not n.startswith("+"):
+        n = "+" + n
+    return n, f"whatsapp:{n}"
+
+
+async def _dograh_session_key(phone_number: str) -> str:
+    """AgentX session key for a conversation.
+
+    Before any reset this is the WhatsApp number itself, so existing
+    conversations keep their AI memory. After a reset a '#rN' suffix is added,
+    which makes AgentX start a brand-new run (fresh memory) while keeping the
+    old runs for history and billing.
+    """
+    if pg_pool is None:
+        return phone_number
+    _plain, wa = _phone_variants(phone_number)
+    epoch = await pg_pool.fetchval(
+        "SELECT epoch FROM wa_session_epochs WHERE phone_number = $1", wa
+    )
+    return f"{phone_number}#r{epoch}" if epoch else phone_number
+
 
 async def _send_to_dograh(
     *,
@@ -1337,7 +1370,7 @@ async def _process_followups() -> None:
             dograh_response = await _send_to_dograh(
                 api_key=api_key,
                 trigger_path=trigger_path,
-                session_key=phone_number,
+                session_key=await _dograh_session_key(phone_number),
                 text=FOLLOWUP_PROMPTS[stage],
             )
             followup_text = dograh_response["assistant_text"]
@@ -1459,6 +1492,77 @@ async def takeover_conversation(request: Request, _auth: bool = Depends(require_
     return {"success": True, "message": "Takeover successful"}
 
 
+@app.post("/adapter/sessions/reset")
+async def reset_conversations(request: Request, _auth: bool = Depends(require_operator)):
+    """Wipe conversation state so the next message starts a fresh conversation.
+
+    Body: {"phone_numbers": ["+917780313547", ...]} or {"all": true}.
+    Deletes the customer's wa_chats, wa_sessions and wa_leads rows and bumps
+    their reset epoch, so AgentX gets a new session key (fresh AI memory).
+    Agents and AgentX runs/billing are not touched.
+    """
+    if pg_pool is None:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    data = await request.json()
+
+    if data.get("all") is True:
+        rows = await pg_pool.fetch(
+            """SELECT phone_number FROM wa_sessions
+               UNION SELECT phone_number FROM wa_chats
+               UNION SELECT phone_number FROM wa_session_epochs"""
+        )
+        raw_numbers = [r["phone_number"] for r in rows]
+    else:
+        raw_numbers = data.get("phone_numbers") or []
+        if not isinstance(raw_numbers, list) or not raw_numbers:
+            raise HTTPException(
+                status_code=400,
+                detail='Provide "phone_numbers": [...] or "all": true',
+            )
+
+    seen: set[str] = set()
+    results = []
+    for raw in raw_numbers:
+        plain, wa = _phone_variants(str(raw))
+        if not plain or plain == "+" or wa in seen:
+            continue
+        seen.add(wa)
+        variants = [plain, wa]
+        async with pg_pool.acquire() as conn:
+            async with conn.transaction():
+                chats = await conn.execute(
+                    "DELETE FROM wa_chats WHERE phone_number = ANY($1::text[])", variants
+                )
+                sessions = await conn.execute(
+                    "DELETE FROM wa_sessions WHERE phone_number = ANY($1::text[])", variants
+                )
+                leads = await conn.execute(
+                    "DELETE FROM wa_leads WHERE phone_number = ANY($1::text[])", variants
+                )
+                epoch = await conn.fetchval(
+                    """INSERT INTO wa_session_epochs (phone_number, epoch, reset_at)
+                       VALUES ($1, 1, NOW())
+                       ON CONFLICT (phone_number)
+                       DO UPDATE SET epoch = wa_session_epochs.epoch + 1, reset_at = NOW()
+                       RETURNING epoch""",
+                    wa,
+                )
+        results.append({
+            "phone_number": plain,
+            "chats_deleted": int(chats.split()[-1]),
+            "sessions_deleted": int(sessions.split()[-1]),
+            "leads_deleted": int(leads.split()[-1]),
+            "reset_epoch": epoch,
+        })
+        for key in variants:
+            SESSIONS_STORE.pop(key, None)
+            MESSAGE_STORE.pop(key, None)
+
+    CONVERSATIONS_CACHE.clear()
+    logger.info(f"🧹 Reset {len(results)} conversation(s)")
+    return {"reset": results}
+
+
 @app.post("/adapter/release")
 async def release_conversation(request: Request, _auth: bool = Depends(require_operator)):
     """Release conversation back to AI."""
@@ -1502,7 +1606,7 @@ async def release_conversation(request: Request, _auth: bool = Depends(require_o
                     resume_response = await _send_to_dograh(
                         api_key=api_key,
                         trigger_path=trigger_path,
-                        session_key=phone_number,
+                        session_key=await _dograh_session_key(phone_number),
                         text=resume_prompt,
                     )
                     resume_text = resume_response.get("assistant_text", "")
