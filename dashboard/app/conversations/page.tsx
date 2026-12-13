@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
-  getConversations, getMessages, getAgents, takeover, release, sendMessage,
+  getConversations, getMessages, getAgents, takeover, release, sendMessage, resetConversation,
   type Conversation, type Message, type Agent,
 } from "@/lib/api";
 import { formatTime, formatPhone, statusColor } from "@/lib/utils";
-import { UserCheck, Bot, Send, RefreshCw, MessageCircle } from "lucide-react";
+import { UserCheck, Bot, Send, RefreshCw, MessageCircle, RotateCcw } from "lucide-react";
 
 function ConversationsInner() {
   const searchParams = useSearchParams();
@@ -117,6 +117,26 @@ function ConversationsInner() {
       await release(activeConvo.phone_number);
       setActiveConvo((p) => p ? { ...p, human_takeover: false } : p);
       setConvos((p) => p.map((c) => c.phone_number === activeConvo.phone_number ? { ...c, human_takeover: false } : c));
+    } catch (e: any) { setError(e.message); }
+    finally { setActionLoading(false); }
+  };
+
+  const handleReset = async () => {
+    if (!activeConvo) return;
+    const phone = activeConvo.phone_number;
+    const ok = window.confirm(
+      `Reset the conversation with ${formatPhone(phone)}?\n\n` +
+      "This deletes its messages, session and lead, and the AI starts a brand-new " +
+      "conversation on the next message. This cannot be undone."
+    );
+    if (!ok) return;
+    setActionLoading(true); setError("");
+    try {
+      await resetConversation(phone);
+      setMessages([]);
+      setActiveConvo(null);
+      setConvos((p) => p.filter((c) => c.phone_number !== phone));
+      router.push("/conversations");
     } catch (e: any) { setError(e.message); }
     finally { setActionLoading(false); }
   };
@@ -298,6 +318,11 @@ function ConversationsInner() {
                     <UserCheck size={13} /> Take Over
                   </button>
                 )}
+                <button onClick={handleReset} disabled={actionLoading}
+                  title="Delete this conversation and start fresh"
+                  className="flex items-center gap-1.5 text-xs font-medium bg-red-500/10 text-red-400 border border-red-500/30 px-3 py-1.5 rounded-lg hover:bg-red-500/20 transition-colors disabled:opacity-50">
+                  <RotateCcw size={13} /> Reset
+                </button>
               </div>
             </div>
 
